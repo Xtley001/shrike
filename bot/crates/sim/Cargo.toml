@@ -1,0 +1,11 @@
+[package]
+name    = "sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy      = { workspace = true }
+core-types = { path = "../core" }
+eyre       = { workspace = true }
+tokio      = { workspace = true }
+tracing    = { workspace = true }

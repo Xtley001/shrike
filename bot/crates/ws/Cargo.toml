@@ -1,0 +1,13 @@
+[package]
+name    = "shrike-ws"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio              = { workspace = true }
+futures            = { workspace = true }
+tokio-tungstenite  = { workspace = true }
+eyre               = { workspace = true }
+tracing            = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }

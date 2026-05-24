@@ -1,0 +1,32 @@
+[package]
+name    = "shrike-bot"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "shrike-bot"
+path = "src/main.rs"
+
+[dependencies]
+alloy              = { workspace = true }
+api                = { path = "../api", package = "shrike-api" }
+axum               = { workspace = true }
+core-types         = { path = "../core" }
+depth              = { path = "../depth", package = "shrike-depth" }
+executor           = { path = "../executor" }
+feeds              = { path = "../feeds" }
+node               = { path = "../node", package = "shrike-node" }
+risk               = { path = "../risk" }
+sim                = { path = "../sim" }
+sizing             = { path = "../sizing" }
+dashmap            = { workspace = true }
+dotenvy            = "0.15"
+eyre               = { workspace = true }
+futures-util       = "0.3"
+parking_lot        = { workspace = true }
+secrecy            = { workspace = true }
+serde              = { workspace = true }
+serde_json         = "1"
+tokio              = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

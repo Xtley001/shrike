@@ -1,0 +1,76 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# SHRIKE — Systemd Service Unit
+# Phase 4 hardware: 16-core dedicated server, Ubuntu 22.04, low-latency kernel
+#
+# Install:
+#   sudo cp shrike-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now shrike-bot
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=Shrike MEV Arbitrage Bot
+Documentation=https://github.com/yourorg/shrike
+After=network-online.target berachain-node.service
+Wants=network-online.target
+Requires=berachain-node.service
+
+[Service]
+Type=simple
+User=shrike
+Group=shrike
+WorkingDirectory=/opt/shrike
+
+# ── Binary ────────────────────────────────────────────────────────────────────
+ExecStart=/opt/shrike/bin/shrike-bot
+
+# ── Environment ───────────────────────────────────────────────────────────────
+EnvironmentFile=/opt/shrike/.env
+Environment=RUST_LOG=info,shrike=debug
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+
+# ── CPU isolation — cores 4-7 reserved for bot (Phase 4: 16-core) ─────────────
+# Pair with kernel boot param: isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7
+CPUAffinity=4 5 6 7
+
+# ── Real-time scheduling — SCHED_FIFO priority 50 ────────────────────────────
+# Requires: /etc/security/limits.d/shrike.conf with rtprio unlimited
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=50
+CPUSchedulingResetOnFork=false
+
+# ── Memory ────────────────────────────────────────────────────────────────────
+# Lock all pages in RAM — prevents page faults during arb execution
+LimitMEMLOCK=infinity
+MemorySwapMax=0
+
+# ── Resource limits ───────────────────────────────────────────────────────────
+LimitNOFILE=1048576
+LimitNPROC=65536
+LimitCORE=infinity
+
+# ── Restart policy ───────────────────────────────────────────────────────────
+Restart=on-failure
+RestartSec=2s
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# ── Hardening (keep attack surface minimal) ──────────────────────────────────
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/shrike/data /opt/shrike/logs
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_NICE CAP_IPC_LOCK
+
+# ── OOM protection — never kill the bot ──────────────────────────────────────
+OOMScoreAdjust=-900
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=shrike-bot
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[package]
+name    = "shrike-router"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy        = { workspace = true }
+eyre         = { workspace = true }
+petgraph     = { workspace = true }
+tracing      = { workspace = true }
+core-types   = { path = "../core" }
+shrike-depth = { path = "../depth" }

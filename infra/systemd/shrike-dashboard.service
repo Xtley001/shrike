@@ -1,0 +1,21 @@
+# shrike-dashboard.service — Nginx serving the Shrike dashboard
+# Audit §31: Missing shrike-dashboard.service (Build Instructor §2.1 requirement)
+[Unit]
+Description=Shrike MEV Dashboard (Nginx)
+After=network.target shrike-bot.service
+Wants=shrike-bot.service
+
+[Service]
+Type=forking
+PIDFile=/run/nginx.pid
+ExecStartPre=/usr/sbin/nginx -t -c /opt/shrike/infra/nginx/shrike.conf
+ExecStart=/usr/sbin/nginx -c /opt/shrike/infra/nginx/shrike.conf
+ExecReload=/bin/kill -s HUP $MAINPID
+ExecStop=/bin/kill -s QUIT $MAINPID
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run /var/log/nginx
+
+[Install]
+WantedBy=multi-user.target
