@@ -86,6 +86,11 @@ pub struct SizeResult {
     pub optimal_input:    U256,
     pub estimated_profit: U256,
     pub flash_source:     FlashSource,
+    /// Finding #11: expected output of the buy leg — used to derive per-leg
+    /// slippage floor in calldata. Set to optimal_input if unknown.
+    pub expected_buy_out:  U256,
+    /// Finding #11: expected output of the sell leg (= estimated buy_out + profit).
+    pub expected_sell_out: U256,
 }
 
 /// Live pool state as maintained in DashMap

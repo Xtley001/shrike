@@ -18,6 +18,7 @@ uint8 constant POOL_TYPE_KODIAK_V2 = 0;
 uint8 constant POOL_TYPE_KODIAK_V3 = 1;
 uint8 constant POOL_TYPE_WOOFI     = 2;
 uint8 constant POOL_TYPE_BROWNFI   = 3;
+uint8 constant POOL_TYPE_BEX       = 4; // Balancer V2 fork — uses IVault.swap(), not getReserves()
 
 interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
@@ -71,6 +72,36 @@ interface IBrownFiPool {
     ) external returns (uint256 amountOut);
 }
 
+// Balancer V2 Vault — used by BEX (weighted pool AMM)
+interface IBalancerVault {
+    enum SwapKind { GIVEN_IN, GIVEN_OUT }
+
+    struct SingleSwap {
+        bytes32  poolId;
+        SwapKind kind;
+        address  assetIn;
+        address  assetOut;
+        uint256  amount;
+        bytes    userData;
+    }
+
+    struct FundManagement {
+        address          sender;
+        bool             fromInternalBalance;
+        address payable  recipient;
+        bool             toInternalBalance;
+    }
+
+    function swap(
+        SingleSwap calldata singleSwap,
+        FundManagement calldata funds,
+        uint256 limit,
+        uint256 deadline
+    ) external returns (uint256 amountOut);
+
+    function getPool(bytes32 poolId) external view returns (address poolAddress, uint8 specialization);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 contract ShrikeArb {
@@ -80,6 +111,7 @@ contract ShrikeArb {
     address public immutable profitWallet;
     address public immutable honeyToken;
     address public immutable v3Router;      // Kodiak V3 SwapRouter — passed as constructor arg
+    address public immutable bexVault;      // Balancer V2 Vault — BEX weighted pool AMM
 
     // ── State ─────────────────────────────────────────────────────────────────
     uint256 private _unlocked    = 1;
@@ -142,10 +174,13 @@ contract ShrikeArb {
     // _v3Router: real Kodiak V3 SwapRouter address on Berachain mainnet.
     //   Look this up from Kodiak docs / deployment registry before deploying.
     //   Do NOT pass a placeholder — every V3 swap routes through this address.
+    // _bexVault: Balancer V2 Vault address on Berachain mainnet.
+    //   BEX is a weighted pool AMM — all BEX swaps go through the Vault.
     constructor(
         address _profitWallet,
         address _honeyToken,
         address _v3Router,
+        address _bexVault,
         address[] memory _flashPools,
         uint256 _minProfit
     ) {
@@ -153,6 +188,7 @@ contract ShrikeArb {
         profitWallet = _profitWallet;
         honeyToken   = _honeyToken;
         v3Router     = _v3Router;
+        bexVault     = _bexVault;
         minProfit    = _minProfit;
 
         for (uint256 i = 0; i < _flashPools.length; i++) {
@@ -310,13 +346,16 @@ contract ShrikeArb {
             /* poolC */, /* unused */, /* unused */,
             /* poolCType */, /* poolCFee */,
             address flashToken,
-            address midToken
-            /* tokenC — unused for 2-pool */
+            address midToken,
+            /* tokenC — unused for 2-pool */,
+            uint256 minBuyOut,    // Finding #11: per-leg slippage floor (buy leg)
+            uint256 minSellOut    // Finding #11: per-leg slippage floor (sell leg)
         ) = abi.decode(data, (
             uint8, address, address, uint256, uint256,
             uint8, uint8, uint24, uint24,
             address, address, address, uint8, uint24,
-            address, address, address
+            address, address, address,
+            uint256, uint256
         ));
 
         if (block.timestamp > deadline) revert DeadlineExpired();
@@ -325,10 +364,10 @@ contract ShrikeArb {
         uint256 repayAmt = borrowed + fee0;
 
         // Step 1: Buy on buyPool (flashToken → midToken)
-        uint256 bought   = _swap(buyPool,  flashToken, midToken,  borrowed, buyPoolType,  buyPoolFee,  deadline);
+        uint256 bought   = _swap(buyPool,  flashToken, midToken,  borrowed, buyPoolType,  buyPoolFee,  deadline, minBuyOut);
 
         // Step 2: Sell on sellPool (midToken → flashToken)
-        uint256 proceeds = _swap(sellPool, midToken,  flashToken, bought,   sellPoolType, sellPoolFee, deadline);
+        uint256 proceeds = _swap(sellPool, midToken,  flashToken, bought,   sellPoolType, sellPoolFee, deadline, minSellOut);
 
         // Repay flash loan
         _safeTransfer(flashToken, msg.sender, repayAmt);
@@ -363,12 +402,16 @@ contract ShrikeArb {
             uint24  cFee,
             address tokenA,
             address tokenB,
-            address tokenC
+            address tokenC,
+            uint256 minOutA,   // Finding #11: per-leg slippage floor (hop A)
+            uint256 minOutB,   // Finding #11: per-leg slippage floor (hop B)
+            uint256 minOutC    // Finding #11: per-leg slippage floor (hop C)
         ) = abi.decode(data, (
             uint8, address, address, uint256, uint256,
             uint8, uint8, uint24, uint24,
             address, address, address, uint8, uint24,
-            address, address, address
+            address, address, address,
+            uint256, uint256, uint256
         ));
 
         if (block.timestamp > deadline) revert DeadlineExpired();
@@ -377,13 +420,13 @@ contract ShrikeArb {
         uint256 repayAmt = borrowed + fee0;
 
         // Hop A: tokenA → tokenB
-        uint256 afterA = _swap(poolA, tokenA, tokenB, borrowed, aType, aFee, deadline);
+        uint256 afterA = _swap(poolA, tokenA, tokenB, borrowed, aType, aFee, deadline, minOutA);
 
         // Hop B: tokenB → tokenC
-        uint256 afterB = _swap(poolB, tokenB, tokenC, afterA,   bType, bFee, deadline);
+        uint256 afterB = _swap(poolB, tokenB, tokenC, afterA,   bType, bFee, deadline, minOutB);
 
         // Hop C: tokenC → tokenA (circular)
-        uint256 afterC = _swap(poolC, tokenC, tokenA, afterB,   cType, cFee, deadline);
+        uint256 afterC = _swap(poolC, tokenC, tokenA, afterB,   cType, cFee, deadline, minOutC);
 
         _safeTransfer(tokenA, msg.sender, repayAmt);
 
@@ -408,16 +451,19 @@ contract ShrikeArb {
         uint256 amountIn,
         uint8   poolType,
         uint24  fee,
-        uint256 deadline
+        uint256 deadline,
+        uint256 minAmountOut   // Finding #11: per-swap slippage floor (0 = unprotected)
     ) internal returns (uint256 amountOut) {
         if (poolType == POOL_TYPE_KODIAK_V3) {
-            return _swapV3(pool, tokenIn, tokenOut, amountIn, fee, deadline);
+            return _swapV3(pool, tokenIn, tokenOut, amountIn, fee, deadline, minAmountOut);
         } else if (poolType == POOL_TYPE_KODIAK_V2) {
-            return _swapV2(pool, tokenIn, amountIn, fee);
+            return _swapV2(pool, tokenIn, amountIn, fee, minAmountOut);
         } else if (poolType == POOL_TYPE_WOOFI) {
-            return _swapWooFi(pool, tokenIn, tokenOut, amountIn);
+            return _swapWooFi(pool, tokenIn, tokenOut, amountIn, minAmountOut);
         } else if (poolType == POOL_TYPE_BROWNFI) {
-            return _swapBrownFi(pool, tokenIn, amountIn);
+            return _swapBrownFi(pool, tokenIn, amountIn, minAmountOut);
+        } else if (poolType == POOL_TYPE_BEX) {
+            return _swapBex(pool, tokenIn, tokenOut, amountIn, deadline, minAmountOut);
         } else {
             revert UnsupportedPoolType(poolType);
         }
@@ -429,7 +475,8 @@ contract ShrikeArb {
         address tokenOut,   // explicit — no _otherToken() call
         uint256 amountIn,
         uint24  fee,
-        uint256 deadline
+        uint256 deadline,
+        uint256 minAmountOut   // Finding #11: 0.5% slippage floor from optimizer estimate
     ) internal returns (uint256) {
         // pool param is unused by the router (routing is done by fee+tokens)
         // but kept for interface consistency / future direct-pool swaps
@@ -444,7 +491,7 @@ contract ShrikeArb {
                 recipient:         address(this),
                 deadline:          deadline,
                 amountIn:          amountIn,
-                amountOutMinimum:  0,   // Slippage delegated to minProfit guard in callback. Intentional.
+                amountOutMinimum:  minAmountOut,   // Finding #11: enforce per-swap floor
                 sqrtPriceLimitX96: 0
             })
         );
@@ -453,7 +500,9 @@ contract ShrikeArb {
     function _swapV2(
         address pool,
         address tokenIn,
-        uint256 amountIn
+        uint256 amountIn,
+        uint256 feeBps,
+        uint256 minAmountOut   // Finding #11: per-swap slippage floor
     ) internal returns (uint256 amountOut) {
         _safeTransfer(tokenIn, pool, amountIn);
 
@@ -462,19 +511,21 @@ contract ShrikeArb {
         bool zeroForOne    = pair.token0() == tokenIn;
 
         if (zeroForOne) {
-            amountOut = _getAmountOut(amountIn, r0, r1, 30);
+            amountOut = _getAmountOut(amountIn, r0, r1, feeBps);
             pair.swap(0, amountOut, address(this), "");
         } else {
-            amountOut = _getAmountOut(amountIn, r1, r0, 30);
+            amountOut = _getAmountOut(amountIn, r1, r0, feeBps);
             pair.swap(amountOut, 0, address(this), "");
         }
+        if (minAmountOut > 0 && amountOut < minAmountOut) revert InsufficientProfit(amountOut, minAmountOut);
     }
 
     function _swapWooFi(
         address pool,
         address tokenIn,
         address tokenOut,   // explicit — WooPP is multi-asset, no token0()/token1()
-        uint256 amountIn
+        uint256 amountIn,
+        uint256 minAmountOut   // Finding #11: per-swap slippage floor (1% from optimizer estimate)
     ) internal returns (uint256) {
         _safeApprove(tokenIn, pool, amountIn);
 
@@ -482,7 +533,7 @@ contract ShrikeArb {
             tokenIn,
             tokenOut,
             amountIn,
-            0,
+            minAmountOut,   // Finding #11: was hardcoded 0 — now enforced
             address(this),
             honeyToken
         );
@@ -491,16 +542,53 @@ contract ShrikeArb {
     function _swapBrownFi(
         address pool,
         address tokenIn,
-        uint256 amountIn
+        uint256 amountIn,
+        uint256 minAmountOut   // Finding #11: per-swap slippage floor (1% from optimizer estimate)
     ) internal returns (uint256) {
         _safeApprove(tokenIn, pool, amountIn);
 
         return IBrownFiPool(pool).swap(
             tokenIn,
             amountIn,
-            0,
+            minAmountOut,   // Finding #11: was hardcoded 0 — now enforced
             address(this)
         );
+    }
+    }
+
+    /// BEX — Balancer V2 weighted pool AMM.
+    /// `pool` is the poolId (bytes32 packed into address — caller must cast).
+    /// The vault address is stored as `bexVault` immutable.
+    function _swapBex(
+        address pool,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 deadline,
+        uint256 minAmountOut   // Finding #11: per-swap slippage floor passed as Vault limit
+    ) internal returns (uint256) {
+        // pool encodes the Balancer poolId as bytes32; cast back from address slot
+        bytes32 poolId = bytes32(bytes20(pool)) >> 96;
+        // Approve vault to pull tokenIn
+        _safeApprove(tokenIn, bexVault, amountIn);
+
+        IBalancerVault.SingleSwap memory singleSwap = IBalancerVault.SingleSwap({
+            poolId:   poolId,
+            kind:     IBalancerVault.SwapKind.GIVEN_IN,
+            assetIn:  tokenIn,
+            assetOut: tokenOut,
+            amount:   amountIn,
+            userData: ""
+        });
+
+        IBalancerVault.FundManagement memory funds = IBalancerVault.FundManagement({
+            sender:              address(this),
+            fromInternalBalance: false,
+            recipient:           payable(address(this)),
+            toInternalBalance:   false
+        });
+
+        return IBalancerVault(bexVault).swap(singleSwap, funds, minAmountOut, deadline);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

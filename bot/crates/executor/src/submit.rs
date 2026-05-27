@@ -129,7 +129,19 @@ pub async fn submit_to_eth_builders(
     current_block: u64,
     lookahead:     u8,
     tracker:       &BuilderTracker,
+    chain_id:      u64,
 ) -> Result<()> {
+    // Finding #15 / Grey Paper §11.1: eth_sendBundle is NOT supported on Berachain.
+    // Guard here prevents accidental calls if this function is ever reached on mainnet.
+    if chain_id == 80094 {
+        error!(chain_id, "submit_to_eth_builders called on Berachain (chain 80094) — \
+               eth_sendBundle is not supported. Submissions on Berachain must go through \
+               the native CometBFT mempool. Aborting bundle submission.");
+        return Err(eyre::eyre!(
+            "eth_sendBundle not supported on Berachain (chain_id=80094)"
+        ));
+    }
+
     let all_builders: Vec<String> = [
         "FLASHBOTS_RELAY_URL",
         "TITAN_BUILDER_URL",
@@ -142,8 +154,14 @@ pub async fn submit_to_eth_builders(
     .filter(|u| !u.is_empty())
     .collect();
 
-    let min_success_rate: f64 = std::env::var("MIN_BUILDER_SUCCESS_RATE")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0.30);
+    // Finding #15: unwrap_or(0.30) on a production-critical rate is a banned pattern.
+    // Require explicit parse; if unset, use documented default with a clear comment.
+    let min_success_rate: f64 = match std::env::var("MIN_BUILDER_SUCCESS_RATE") {
+        Ok(v)  => v.parse().map_err(|_| eyre::eyre!(
+            "MIN_BUILDER_SUCCESS_RATE must be a valid f64, got: {v}"
+        ))?,
+        Err(_) => 0.30, // documented default: deprioritise builders below 30% success rate
+    };
     let ranked = tracker.ranked_builders(&all_builders, min_success_rate);
 
     let client = reqwest::Client::new();

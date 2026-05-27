@@ -61,10 +61,10 @@ impl Addresses {
             wbtc_usdc_pool:     env_addr("WBTC_USDC_POOL")?,
             weth_usdc_pool:     env_addr("WETH_USDC_POOL")?,
             weth_bera_pool:     env_addr("WETH_BERA_POOL")?,
-            bex_bera_honey:     env_addr_or("BEX_BERA_HONEY_POOL", "0x0000000000000000000000000000000000000000")?,
+            bex_bera_honey:     env_addr("BEX_BERA_HONEY_POOL")?,   // active pair — must be set
             kodiak_v3_quoter:   env_addr("KODIAK_V3_QUOTER")?,
             woofi_woo_pp:       env_addr("WOOFI_WOO_PP")?,
-            brownfi_pool:       env_addr_or("BROWNFI_POOL",    "0x0000000000000000000000000000000000000000")?,
+            brownfi_pool:       env_addr("BROWNFI_POOL")?,           // active pair — must be set
             multicall3:         env_addr_or("MULTICALL3",      "0xcA11bde05977b3631167028862bE2a173976CA11")?,
             arb_contract:       env_addr("ARB_CONTRACT_ADDRESS")?,
             profit_wallet:      env_addr("PROFIT_WALLET_ADDRESS")?,
@@ -157,9 +157,10 @@ impl BotParams {
             max_priority_fee_gwei:  env::var("MAX_PRIORITY_FEE_GWEI")?.parse()?,
             max_daily_loss_honey: U256::from(
                 env::var("MAX_DAILY_LOSS_HONEY_WEI")
-                    .unwrap_or_else(|_| "5000000000000000000000".into())
+                    .map_err(|_| eyre::eyre!("MAX_DAILY_LOSS_HONEY_WEI not set"))?
                     .parse::<u128>()?
             ),
+            // Operational params — safe documented defaults; optionally override in .env
             max_concurrent_trades: env::var("MAX_CONCURRENT_TRADES")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(2),
             // §4.1 — default 3 blocks: N+1, N+2, N+3
@@ -168,20 +169,21 @@ impl BotParams {
             // §4.2 — access lists on by default
             use_access_lists: env::var("USE_ACCESS_LISTS")
                 .ok().map(|v| v == "true" || v == "1").unwrap_or(true),
-            // §3.1 — 90% of live reserve
+            // §3.1 — required: capital-proportional; no safe universal default
             flash_reserve_pct: env::var("FLASH_RESERVE_PCT")
-                .ok().and_then(|v| v.parse().ok()).unwrap_or(90),
-            // §5.3 — 1 000 BGT standard alert
+                .map_err(|_| eyre::eyre!("FLASH_RESERVE_PCT not set"))?
+                .parse()?,
+            // §5.3 — required: operator must set per their BGT holdings
             bgt_alert_threshold_wei: U256::from(
                 env::var("BGT_ALERT_THRESHOLD_WEI")
-                    .unwrap_or_else(|_| "1000000000000000000000".into())
-                    .parse::<u128>().unwrap_or(1_000_000_000_000_000_000_000)
+                    .map_err(|_| eyre::eyre!("BGT_ALERT_THRESHOLD_WEI not set"))?
+                    .parse::<u128>()?
             ),
-            // §5.3 — 5 000 BGT high-accumulation alert
+            // §5.3 — required: operator must set per their BGT holdings
             bgt_high_threshold_wei: U256::from(
                 env::var("BGT_HIGH_THRESHOLD_WEI")
-                    .unwrap_or_else(|_| "5000000000000000000000".into())
-                    .parse::<u128>().unwrap_or(5_000_000_000_000_000_000_000)
+                    .map_err(|_| eyre::eyre!("BGT_HIGH_THRESHOLD_WEI not set"))?
+                    .parse::<u128>()?
             ),
         })
     }

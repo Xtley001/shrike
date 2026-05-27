@@ -121,7 +121,15 @@ impl Optimizer {
             if profit <= 0 { return None; }
             let ep = U256::from(profit as u128);
             if ep < self.min_profit_wei { return None; }
-            return Some(SizeResult { optimal_input: max_input, estimated_profit: ep, flash_source: pair.flash_source });
+            let expected_buy_out  = woofi_linear_output(max_input, buy_sqrt_price_x96.unwrap_or(U256::ZERO));
+            let expected_sell_out = expected_buy_out + ep;
+            return Some(SizeResult {
+                optimal_input: max_input,
+                estimated_profit: ep,
+                flash_source: pair.flash_source,
+                expected_buy_out,
+                expected_sell_out,
+            });
         }
 
         // AMM pools: binary search — 24 iterations gives ~1 ppm precision
@@ -167,7 +175,15 @@ impl Optimizer {
         if profit_i128 <= 0 { return None; }
         let estimated_profit = U256::from(profit_i128 as u128);
         if estimated_profit < self.min_profit_wei { return None; }
-        Some(SizeResult { optimal_input, estimated_profit, flash_source: pair.flash_source })
+        let expected_buy_out  = amm_output(buy_res_in, buy_res_out, optimal_input, buy_fee_bps);
+        let expected_sell_out = expected_buy_out + estimated_profit;
+        Some(SizeResult {
+            optimal_input,
+            estimated_profit,
+            flash_source: pair.flash_source,
+            expected_buy_out,
+            expected_sell_out,
+        })
     }
 
     /// Find optimal flash input for a 3-hop arb.
@@ -228,7 +244,16 @@ impl Optimizer {
         if profit <= 0 { return None; }
         let estimated_profit = U256::from(profit as u128);
         if estimated_profit < self.min_profit_wei { return None; }
-        Some(SizeResult { optimal_input: optimal, estimated_profit, flash_source: route.flash_source })
+        // For 3-hop, expected_buy_out is the output of hop A (the "buy" entry leg)
+        let expected_buy_out  = amm_output(a_in, a_out, optimal, a_fee);
+        let expected_sell_out = expected_buy_out + estimated_profit; // conservative approximation
+        Some(SizeResult {
+            optimal_input: optimal,
+            estimated_profit,
+            flash_source: route.flash_source,
+            expected_buy_out,
+            expected_sell_out,
+        })
     }
 
     /// Dynamic minimum profit: base + boost for high-spread windows.

@@ -118,11 +118,11 @@ fn build_three_hop_routes(a: &Addresses) -> Vec<ThreeHopRoute> {
     vec![
         ThreeHopRoute {
             name: "HONEY→USDC→WETH→HONEY".into(), tier: 1,
-            pool_a: Pool { address: a.woofi_woo_pp,    dex: Dex::WooFi,    fee_bps: 10, token0: a.honey_token, token1: a.usdc_token },
+            // Grey Paper §7: first leg is KodiakV3, not WooFi
+            pool_a: Pool { address: a.honey_usdc_pool, dex: Dex::KodiakV3, fee_bps: 5,  token0: a.honey_token, token1: a.usdc_token },
             pool_b: Pool { address: a.weth_usdc_pool,  dex: Dex::KodiakV3, fee_bps: 5,  token0: a.usdc_token,  token1: a.weth_token },
             pool_c: Pool { address: a.honey_weth_pool, dex: Dex::BrownFi,  fee_bps: 20, token0: a.weth_token,  token1: a.honey_token },
             flash_source: FlashSource::HoneyUsdc,
-            tier: 1,
         },
         ThreeHopRoute {
             name: "HONEY→BERA→USDC→HONEY".into(), tier: 2,
@@ -179,8 +179,9 @@ async fn main() -> Result<()> {
     info!(url = %ws_url, "Connected to node");
 
     let chain_id: u64 = std::env::var("CHAIN_ID")
-        .unwrap_or_else(|_| "80094".into())
-        .parse()?;
+        .map_err(|_| eyre::eyre!("CHAIN_ID not set"))?
+        .parse()
+        .map_err(|_| eyre::eyre!("CHAIN_ID must be a valid u64"))?;
     let node_chain_id = provider.get_chain_id().await?;
     eyre::ensure!(
         node_chain_id == chain_id,
@@ -199,7 +200,10 @@ async fn main() -> Result<()> {
     // Fixes the concurrent nonce race where two tasks both called
     // get_transaction_count() and received the same pending nonce.
     let caller = presign_engine.signer_address();
-    let initial_nonce = provider.get_transaction_count(caller).await.unwrap_or(0);
+    let initial_nonce = provider
+        .get_transaction_count(caller)
+        .await
+        .map_err(|e| eyre::eyre!("Failed to fetch initial nonce: {e}"))?;
     let nonce_counter: Arc<AtomicU64> = Arc::new(AtomicU64::new(initial_nonce));
     info!(nonce = initial_nonce, "Nonce counter seeded");
 
@@ -237,7 +241,17 @@ async fn main() -> Result<()> {
     let routes: Arc<Vec<ThreeHopRoute>> = Arc::new(build_three_hop_routes(&addrs));
     info!(pairs = pairs.len(), routes = routes.len(), "Pair matrix loaded");
 
-    let watchdog = Arc::new(ChainWatchdog::new(Arc::clone(&bot_paused), Arc::clone(&revert_tracker)));
+    let tg_token   = std::env::var("TELEGRAM_BOT_TOKEN")
+        .map_err(|_| eyre::eyre!("TELEGRAM_BOT_TOKEN not set"))?;
+    let tg_chat_id = std::env::var("TELEGRAM_CHAT_ID")
+        .map_err(|_| eyre::eyre!("TELEGRAM_CHAT_ID not set"))?;
+
+    let watchdog = Arc::new(ChainWatchdog::new(
+        Arc::clone(&bot_paused),
+        Arc::clone(&revert_tracker),
+        tg_token,
+        tg_chat_id,
+    ));
     { let w = Arc::clone(&watchdog); tokio::spawn(async move { w.run().await }); }
 
     {
@@ -323,7 +337,7 @@ async fn main() -> Result<()> {
                 if !bot_paused.load(Ordering::Relaxed) {
                     bot_paused.store(true, Ordering::Relaxed);
                     error!("DAILY LOSS BREAKER: {} HONEY — auto-pausing", format_honey(loss));
-                    send_alert(&format!(
+                    send_alert(&watchdog.tg_token, &watchdog.tg_chat_id, &format!(
                         "🚨 SHRIKE LOSS BREAKER: {} HONEY lost today. Bot paused.",
                         format_honey(loss)
                     )).await;
@@ -385,10 +399,13 @@ async fn main() -> Result<()> {
             let break_even = pair.flash_source.break_even_bps();
             let trigger    = pair.flash_source.trigger_threshold_bps();
             if spread.spread_bps >= break_even && spread.spread_bps < trigger {
-                let approx    = estimate_flash_amount(&pair.flash_source);
+                let approx = match flash_source_depth(&*provider, pair.flash_source, &addrs).await {
+                    Ok(d)  => d * U256::from(params.read().flash_reserve_pct as u64) / U256::from(100u64),
+                    Err(e) => { warn!(pair=%pair.name, "Depth query (presign): {e}"); continue; }
+                };
                 let min_p     = optimizer.dynamic_min_profit(spread.spread_bps);
                 let (eff_buy, eff_sell) = effective_pools(pair, spread.buy_first);
-                let calldata  = build_calldata(pair, &eff_buy, &eff_sell, approx, min_p, block_timestamp, &addrs);
+                let calldata  = build_calldata(pair, &eff_buy, &eff_sell, approx, min_p, block_timestamp, &addrs, approx, approx);
                 let pse                  = Arc::clone(&presign_engine);
                 let nonce_counter_presign = Arc::clone(&nonce_counter);
                 let prov      = Arc::clone(&provider);
@@ -421,7 +438,10 @@ async fn main() -> Result<()> {
                 Arc::clone(&simulator), Arc::clone(&builder_tracker), Arc::clone(&access_list_cache),
                 Arc::clone(&nonce_counter),
             );
-            let max_input   = estimate_flash_amount(&pair.flash_source);
+            let max_input = match flash_source_depth(&*provider, pair.flash_source, &addrs).await {
+                Ok(d)  => d * U256::from(params.read().flash_reserve_pct as u64) / U256::from(100u64),
+                Err(e) => { warn!(pair=%pair.name, "Depth query: {e}"); continue; }
+            };
             let quoter_addr = addrs.kodiak_v3_quoter;
 
             tokio::spawn(async move {
@@ -466,7 +486,19 @@ async fn main() -> Result<()> {
         }
     }
 
-    error!("Block stream ended — shutting down");
+    // Primary stream ended — attempt seamless failover to RPC_FALLBACK_URL
+    // before giving up (Grey Paper §10.2 / Finding #14).
+    error!("Primary block stream ended — attempting fallback reconnect");
+    match shrike_node::connection::connect_fallback().await {
+        Ok(_) => {
+            // Fallback connected; systemd will restart us cleanly. Log and exit
+            // so the process re-enters main() with the fallback provider.
+            error!("Fallback provider available — restarting under systemd (RestartSec=2s)");
+        }
+        Err(e) => {
+            error!("Fallback reconnect also failed: {e} — shutting down");
+        }
+    }
     Ok(())
 }
 
@@ -502,8 +534,8 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
 
     let reserve_pct  = params.read().flash_reserve_pct as u64;
     let capped_input = match flash_source_depth(provider, pair.flash_source, addrs).await {
-        Ok(d) => (d * U256::from(reserve_pct) / U256::from(100u64)).min(max_input),
-        Err(e) => { warn!(pair=%pair.name, "Depth query: {e}"); max_input }
+        Ok(d)  => (d * U256::from(reserve_pct) / U256::from(100u64)).min(max_input),
+        Err(e) => { warn!(pair=%pair.name, "Depth query inside execute: {e} — skipping"); return; }
     };
 
     let q96 = U256::from(1u128 << 96);
@@ -567,7 +599,7 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
     }
 
     let min_profit = params.read().min_profit_honey_wei;
-    let calldata   = build_calldata(pair, &eff_buy, &eff_sell, sr.optimal_input, min_profit, block_ts, addrs);
+    let calldata   = build_calldata(pair, &eff_buy, &eff_sell, sr.optimal_input, min_profit, block_ts, addrs, sr.expected_buy_out, sr.expected_sell_out);
 
     let caller = presigner.signer_address();
     match simulator.simulate(caller, addrs.arb_contract, calldata.clone(), ARB_GAS_LIMIT_SIM).await {
@@ -659,7 +691,10 @@ async fn execute_three_hop_arb<P: Provider + Clone>(
     if bot_paused.load(Ordering::Relaxed) { return; }
     if rt.is_disabled(&route.name) { return; }
 
-    let max_input = estimate_flash_amount(&route.flash_source);
+    let max_input = match flash_source_depth(provider, route.flash_source, addrs).await {
+        Ok(d)  => d * U256::from(params.read().flash_reserve_pct as u64) / U256::from(100u64),
+        Err(e) => { warn!(route=%route.name, "Depth query (3-hop): {e} — skipping"); return; }
+    };
     let q96 = U256::from(1u128 << 96);
     let (a0,a1) = token_depths(U256::from(sa.liquidity), sa.sqrt_price_x96, q96);
     let (b0,b1) = token_depths(U256::from(sb.liquidity), sb.sqrt_price_x96, q96);
@@ -705,6 +740,9 @@ async fn execute_three_hop_arb<P: Provider + Clone>(
         route.pool_a.fee_bps, route.pool_b.fee_bps, route.pool_c.fee_bps,
         token_a, token_b, token_c,
         min_profit, block_ts,
+        sr.expected_buy_out,           // hop A expected output (Finding #11)
+        sr.expected_sell_out,          // hop B expected output (conservative approx)
+        sr.optimal_input + sr.estimated_profit, // hop C expected output
     );
 
     let caller = presigner.signer_address();
@@ -806,8 +844,27 @@ async fn refresh_pool_states<P: Provider + Clone>(
                     });
                 }
             }
-            Dex::KodiakV2 | Dex::Bex => {
+            Dex::KodiakV2 => {
                 if let Ok(state) = feeds::kodiak_v2::update_v2_pool_state(provider, pool_addr, block_number).await {
+                    states.insert(key, state);
+                }
+            }
+            Dex::Bex => {
+                // Finding #4: BEX is Balancer V2 — query via Vault.getPoolTokens(), not getReserves()
+                let vault_addr = std::env::var("BEX_VAULT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(feeds::bex::BEX_VAULT_SENTINEL);
+                // pool_addr encodes the Balancer poolId as bytes32 packed into an address
+                let pool_id_bytes: [u8; 32] = {
+                    let mut b = [0u8; 32];
+                    b[..20].copy_from_slice(pool_addr.as_ref());
+                    b
+                };
+                let pool_id = alloy::primitives::FixedBytes::<32>::from(pool_id_bytes);
+                if let Ok(state) = feeds::bex::update_bex_pool_state(
+                    provider, pool_id, token0, token1, vault_addr, block_number,
+                ).await {
                     states.insert(key, state);
                 }
             }
@@ -885,13 +942,15 @@ fn mid_token(ft: Address, eff_buy: &Pool) -> Address {
 }
 
 fn build_calldata(
-    pair:        &ArbPair,
-    eff_buy:     &Pool,
-    eff_sell:    &Pool,
-    flash_amount: U256,
-    min_profit:  U256,
-    block_ts:    u64,
-    addrs:       &Addresses,
+    pair:             &ArbPair,
+    eff_buy:          &Pool,
+    eff_sell:         &Pool,
+    flash_amount:     U256,
+    min_profit:       U256,
+    block_ts:         u64,
+    addrs:            &Addresses,
+    expected_buy_out: U256,    // Finding #11: optimizer estimate for buy leg
+    expected_sell_out: U256,   // Finding #11: optimizer estimate for sell leg
 ) -> Bytes {
     let ft = flash_token(&pair.flash_source, addrs);
     let mt = mid_token(ft, eff_buy);
@@ -909,6 +968,8 @@ fn build_calldata(
         mt,
         min_profit,
         block_ts,
+        expected_buy_out,
+        expected_sell_out,
     )
 }
 
@@ -993,13 +1054,6 @@ fn flash_pool_addr(source: &FlashSource, addrs: &Addresses) -> Address {
     }
 }
 
-fn estimate_flash_amount(source: &FlashSource) -> U256 {
-    match source {
-        FlashSource::HoneyUsdc => U256::from(500_000u64) * U256::from(10u64.pow(18)),
-        FlashSource::HoneyWeth => U256::from(300_000u64) * U256::from(10u64.pow(18)),
-        FlashSource::WbtcHoney => U256::from(200_000u64) * U256::from(10u64.pow(18)),
-    }
-}
 
 fn format_honey(wei: U256) -> String {
     let d  = U256::from(10u64.pow(18));

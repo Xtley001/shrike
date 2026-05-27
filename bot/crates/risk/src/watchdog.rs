@@ -25,12 +25,17 @@ pub struct ChainWatchdog {
     pub revert_tracker:       Arc<RevertTracker>,
     /// True when paused specifically due to chain halt — cleared on resume
     chain_halt_paused:        Arc<AtomicBool>,
+    /// Telegram credentials — required at startup, never silently empty
+    pub tg_token:             String,
+    pub tg_chat_id:           String,
 }
 
 impl ChainWatchdog {
     pub fn new(
         bot_paused:     Arc<AtomicBool>,
         revert_tracker: Arc<RevertTracker>,
+        tg_token:       String,
+        tg_chat_id:     String,
     ) -> Self {
         let now = now_ms();
         Self {
@@ -41,6 +46,8 @@ impl ChainWatchdog {
             bot_paused,
             revert_tracker,
             chain_halt_paused:   Arc::new(AtomicBool::new(false)),
+            tg_token,
+            tg_chat_id,
         }
     }
 
@@ -54,8 +61,9 @@ impl ChainWatchdog {
             self.chain_halt_paused.store(false, Ordering::Relaxed);
             self.bot_paused.store(false, Ordering::Relaxed);
             let bn = block_number;
+            let (tok, cid) = (self.tg_token.clone(), self.tg_chat_id.clone());
             tokio::spawn(async move {
-                send_alert(&format!(
+                send_alert(&tok, &cid, &format!(
                     "✅ SHRIKE CHAIN RESUMED at block {bn}. Bot auto-unpaused."
                 )).await;
             });
@@ -86,8 +94,9 @@ impl ChainWatchdog {
                     self.bot_paused.store(true, Ordering::Relaxed);
                     self.chain_halt_paused.store(true, Ordering::Relaxed);
                     let ms = elapsed;
+                    let (tok, cid) = (self.tg_token.clone(), self.tg_chat_id.clone());
                     tokio::spawn(async move {
-                        send_alert(&format!(
+                        send_alert(&tok, &cid, &format!(
                             "🚨 SHRIKE CHAIN HALT: No block for {ms}ms. Bot auto-paused. Will auto-resume on next block."
                         )).await;
                     });
@@ -101,8 +110,9 @@ impl ChainWatchdog {
                 if rate > 0.20 && !self.bot_paused.load(Ordering::Relaxed) {
                     warn!(rate_pct = rate * 100.0, "HIGH REVERT RATE — auto-pausing");
                     self.bot_paused.store(true, Ordering::Relaxed);
+                    let (tok, cid) = (self.tg_token.clone(), self.tg_chat_id.clone());
                     tokio::spawn(async move {
-                        send_alert(&format!(
+                        send_alert(&tok, &cid, &format!(
                             "🚨 SHRIKE HIGH REVERT RATE: {:.1}% in last window. Bot auto-paused. Use /unpause after investigating.",
                             rate * 100.0
                         )).await;
@@ -115,8 +125,9 @@ impl ChainWatchdog {
                 if let Some(pct) = disk_usage_pct() {
                     if pct > 85.0 {
                         let p = pct;
+                        let (tok, cid) = (self.tg_token.clone(), self.tg_chat_id.clone());
                         tokio::spawn(async move {
-                            send_alert(&format!(
+                            send_alert(&tok, &cid, &format!(
                                 "⚠️ SHRIKE DISK {p:.1}% FULL. Chain data growing — free space soon."
                             )).await;
                         });
@@ -129,8 +140,8 @@ impl ChainWatchdog {
     /// Telegram polling loop — listens for bot commands.
     /// Commands: /status /pause /unpause /balance
     async fn run_telegram_listener(self: Arc<Self>) {
-        let token   = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
-        let chat_id = std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default();
+        let token   = self.tg_token.clone();
+        let chat_id = self.tg_chat_id.clone();
 
         if token.is_empty() || chat_id.is_empty() {
             warn!("Telegram credentials not set — command listener inactive");
@@ -238,12 +249,15 @@ impl ChainWatchdog {
 
 // ── Standalone alert helper ───────────────────────────────────────────────────
 
-pub async fn send_alert(message: &str) {
-    let token   = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
-    let chat_id = std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default();
+/// Send a Telegram alert. `tg_token` and `tg_chat_id` must be pre-validated at
+/// startup (see `main()`) and passed explicitly — never re-read from env here.
+pub async fn send_alert(tg_token: &str, tg_chat_id: &str, message: &str) {
+    let token   = tg_token;
+    let chat_id = tg_chat_id;
 
     if token.is_empty() || chat_id.is_empty() {
-        warn!("Telegram not configured — alert not sent: {message}");
+        // Should never reach here if startup validation passed; log loudly.
+        error!("send_alert called with empty Telegram credentials — alert NOT sent: {message}");
         return;
     }
 

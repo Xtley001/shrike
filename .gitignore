@@ -1,0 +1,25 @@
+# ── Secrets — NEVER commit these ─────────────────────────────────────────────
+.env
+*.env.local
+.env.*
+!.env.example
+
+# ── Rust build artefacts ──────────────────────────────────────────────────────
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# ── Node / dashboard ──────────────────────────────────────────────────────────
+node_modules/
+dist/
+dashboard/dist/
+dashboard/node_modules/
+
+# ── Deployment / logs ─────────────────────────────────────────────────────────
+*.log
+*.pid
+/deploy/secrets/
+
+# ── OS noise ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

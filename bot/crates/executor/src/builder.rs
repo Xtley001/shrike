@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// SHRIKE — Transaction Calldata Builder  v2.3
+// SHRIKE — Transaction Calldata Builder  v2.3 (post-audit)
 // ─────────────────────────────────────────────────────────────────────────────
 
 use alloy::{
@@ -12,6 +12,7 @@ pub const POOL_TYPE_KODIAK_V2: u8 = 0;
 pub const POOL_TYPE_KODIAK_V3: u8 = 1;
 pub const POOL_TYPE_WOOFI:     u8 = 2;
 pub const POOL_TYPE_BROWNFI:   u8 = 3;
+pub const POOL_TYPE_BEX:       u8 = 4; // Finding #4: Balancer V2 fork — distinct pool type
 
 pub fn dex_to_pool_type(dex: &Dex) -> u8 {
     match dex {
@@ -19,7 +20,7 @@ pub fn dex_to_pool_type(dex: &Dex) -> u8 {
         Dex::KodiakV3 => POOL_TYPE_KODIAK_V3,
         Dex::WooFi    => POOL_TYPE_WOOFI,
         Dex::BrownFi  => POOL_TYPE_BROWNFI,
-        Dex::Bex      => POOL_TYPE_KODIAK_V2, // BEX uses V2-style interface
+        Dex::Bex      => POOL_TYPE_BEX,  // Finding #4: BEX is Balancer V2, not UniV2
     }
 }
 
@@ -41,6 +42,9 @@ sol! {
             // Explicit token path — no on-chain token discovery
             address flashToken;
             address midToken;
+            // Finding #11: per-leg slippage floors (0.5% for V3, 1% for WooFi/BrownFi/BEX)
+            uint256 minBuyOut;
+            uint256 minSellOut;
         }
 
         struct ThreeHopParams {
@@ -62,6 +66,10 @@ sol! {
             address tokenA;
             address tokenB;
             address tokenC;
+            // Finding #11: per-leg slippage floors
+            uint256 minOutA;
+            uint256 minOutB;
+            uint256 minOutC;
         }
 
         function executeArb(ArbParams calldata p) external;
@@ -77,20 +85,28 @@ sol! {
 ///   HoneyUsdc/HoneyWeth → HONEY; WbtcHoney → WBTC.
 /// - `mid_token`: intermediate token (output of buy leg, input of sell leg).
 ///   Derive as: the token in buy_pool that is NOT flash_token.
+///
+/// # Slippage floors (Finding #11)
+/// `expected_buy_out` and `expected_sell_out` are the optimizer's output estimates.
+/// The contract enforces per-leg minimums derived from these:
+///   - V3 legs:                 expected * 995 / 1000  (0.5%)
+///   - WooFi / BrownFi / BEX:  expected * 990 / 1000  (1.0%)
 #[allow(clippy::too_many_arguments)]
 pub fn build_two_pool_calldata(
-    flash_pool:      Address,
-    flash_amount:    U256,
-    buy_pool:        Address,
-    sell_pool:       Address,
-    buy_dex:         &Dex,
-    sell_dex:        &Dex,
-    buy_fee_bps:     u64,
-    sell_fee_bps:    u64,
-    flash_token:     Address,
-    mid_token:       Address,
-    min_profit:      U256,
-    block_timestamp: u64,
+    flash_pool:         Address,
+    flash_amount:       U256,
+    buy_pool:           Address,
+    sell_pool:          Address,
+    buy_dex:            &Dex,
+    sell_dex:           &Dex,
+    buy_fee_bps:        u64,
+    sell_fee_bps:       u64,
+    flash_token:        Address,
+    mid_token:          Address,
+    min_profit:         U256,
+    block_timestamp:    u64,
+    expected_buy_out:   U256,   // Finding #11: optimizer estimate for buy leg output
+    expected_sell_out:  U256,   // Finding #11: optimizer estimate for sell leg output
 ) -> Bytes {
     // deadline = block_ts + 12 — 6 Berachain blocks of slack for CometBFT
     // variance. The minProfit guard provides slippage protection; the deadline
@@ -100,6 +116,10 @@ pub fn build_two_pool_calldata(
 
     let buy_pool_fee  = v3_fee(buy_dex,  buy_fee_bps);
     let sell_pool_fee = v3_fee(sell_dex, sell_fee_bps);
+
+    // Finding #11: derive per-leg slippage floors from optimizer estimates
+    let min_buy_out  = slippage_floor(buy_dex,  expected_buy_out);
+    let min_sell_out = slippage_floor(sell_dex, expected_sell_out);
 
     let params = IShrikeArb::ArbParams {
         flashPool:    flash_pool,
@@ -115,6 +135,8 @@ pub fn build_two_pool_calldata(
         deadline,
         flashToken:   flash_token,
         midToken:     mid_token,
+        minBuyOut:    min_buy_out,
+        minSellOut:   min_sell_out,
     };
 
     IShrikeArb::executeArbCall::new((params,)).abi_encode().into()
@@ -124,10 +146,11 @@ pub fn build_two_pool_calldata(
 ///
 /// # Token path
 /// - `token_a`: start/end token (circular). Borrowed from flash pool, repaid at end.
-///   Typically = pool_a.token0.
-/// - `token_b`: token after pool A swap. Typically = pool_a.token1.
-/// - `token_c`: token after pool B swap. Typically = pool_b.token1.
-///   Pool C converts token_c back to token_a.
+/// - `token_b`: token after pool A swap.
+/// - `token_c`: token after pool B swap. Pool C converts token_c back to token_a.
+///
+/// # Slippage floors (Finding #11)
+/// Pass optimizer output estimates for each hop; floors are derived internally.
 #[allow(clippy::too_many_arguments)]
 pub fn build_three_hop_calldata(
     flash_pool:      Address,
@@ -146,8 +169,15 @@ pub fn build_three_hop_calldata(
     token_c:         Address,
     min_profit:      U256,
     block_timestamp: u64,
+    expected_out_a:  U256,   // Finding #11: optimizer estimate for hop A output
+    expected_out_b:  U256,   // Finding #11: optimizer estimate for hop B output
+    expected_out_c:  U256,   // Finding #11: optimizer estimate for hop C output
 ) -> Bytes {
     let deadline = U256::from(block_timestamp + 12);
+
+    let min_out_a = slippage_floor(dex_a, expected_out_a);
+    let min_out_b = slippage_floor(dex_b, expected_out_b);
+    let min_out_c = slippage_floor(dex_c, expected_out_c);
 
     let params = IShrikeArb::ThreeHopParams {
         flashPool:  flash_pool,
@@ -167,9 +197,24 @@ pub fn build_three_hop_calldata(
         tokenA:     token_a,
         tokenB:     token_b,
         tokenC:     token_c,
+        minOutA:    min_out_a,
+        minOutB:    min_out_b,
+        minOutC:    min_out_c,
     };
 
     IShrikeArb::executeArb3HopCall::new((params,)).abi_encode().into()
+}
+
+/// Finding #11: derive per-swap slippage floor from optimizer estimate.
+/// V3 (tick-based): 0.5% tolerance — tighter because pricing is exact.
+/// WooFi / BrownFi / BEX: 1.0% tolerance — PMM and weighted pools have
+/// slightly higher price impact variance at execution time.
+fn slippage_floor(dex: &Dex, expected_out: U256) -> U256 {
+    match dex {
+        Dex::KodiakV3             => expected_out * U256::from(995u64) / U256::from(1000u64),
+        Dex::WooFi | Dex::BrownFi
+        | Dex::Bex | Dex::KodiakV2 => expected_out * U256::from(990u64) / U256::from(1000u64),
+    }
 }
 
 fn v3_fee(dex: &Dex, fee_bps: u64) -> u32 {
