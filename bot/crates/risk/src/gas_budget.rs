@@ -16,14 +16,19 @@ pub struct GasBudget {
     daily_limit:    u64,
     /// Whether we have already fired the 90% alert
     alerted_90pct:  Arc<std::sync::atomic::AtomicBool>,
+    /// Telegram credentials — validated at startup, passed in explicitly (C6).
+    tg_token:       String,
+    tg_chat_id:     String,
 }
 
 impl GasBudget {
-    pub fn new(daily_limit_gwei: u64) -> Self {
+    pub fn new(daily_limit_gwei: u64, tg_token: String, tg_chat_id: String) -> Self {
         Self {
             consumed_gwei: Arc::new(AtomicU64::new(0)),
             daily_limit:   daily_limit_gwei,
             alerted_90pct: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tg_token,
+            tg_chat_id,
         }
     }
 
@@ -39,7 +44,7 @@ impl GasBudget {
         if pct >= 90.0 && !self.alerted_90pct.swap(true, Ordering::Relaxed) {
             let p = pct;
             warn!(pct, "Gas budget 90% consumed — alert only");
-            send_alert(&format!(
+            send_alert(&self.tg_token, &self.tg_chat_id, &format!(
                 "⚠️ SHRIKE GAS BUDGET {p:.1}% consumed today. Approaching daily limit — monitor closely."
             )).await;
         }

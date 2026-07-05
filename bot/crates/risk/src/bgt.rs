@@ -76,6 +76,7 @@ pub async fn get_bgt_balance<P: Provider + Clone>(
 ///
 /// Call once per session (startup) or periodically from a monitoring task.
 /// `standard_threshold` and `high_threshold` come from `BotParams`.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_bgt_thresholds<P: Provider + Clone>(
     provider:           &P,
     bgt_token:          Address,
@@ -83,6 +84,8 @@ pub async fn check_bgt_thresholds<P: Provider + Clone>(
     standard_threshold: U256,
     high_threshold:     U256,
     state:              &BgtAlertState,
+    tg_token:           &str,   // C6: Telegram creds passed explicitly
+    tg_chat_id:         &str,
 ) -> Result<()> {
     let balance = get_bgt_balance(provider, bgt_token, wallet).await?;
     let bal_fmt = format_honey(balance);
@@ -97,7 +100,7 @@ pub async fn check_bgt_thresholds<P: Provider + Clone>(
     // ── Standard threshold exceeded ───────────────────────────────────────────
     if balance >= standard_threshold && balance < high_threshold {
         warn!(balance = %bal_fmt, "BGT balance exceeds standard threshold");
-        send_alert(&format!(
+        send_alert(tg_token, tg_chat_id, &format!(
             "💰 SHRIKE BGT ALERT: Wallet holds {bal_fmt} BGT — exceeds standard threshold. Consider converting to iBGT."
         )).await;
         *state.last_alert_ts.lock().unwrap() = Some(now);
@@ -106,7 +109,7 @@ pub async fn check_bgt_thresholds<P: Provider + Clone>(
 
     // ── High-accumulation threshold exceeded ──────────────────────────────────
     warn!(balance = %bal_fmt, "BGT balance exceeds HIGH accumulation threshold");
-    send_alert(&format!(
+    send_alert(tg_token, tg_chat_id, &format!(
         "🚨 SHRIKE BGT HIGH ALERT: Wallet holds {bal_fmt} BGT — exceeds HIGH threshold ({} BGT). Immediate attention required.",
         format_honey(high_threshold)
     )).await;
@@ -128,19 +131,6 @@ pub async fn check_bgt_thresholds<P: Provider + Clone>(
     }
 
     Ok(())
-}
-
-/// Legacy helper retained for startup calls in main.rs.
-/// Delegates to the two-threshold version with zero state (no escalation).
-pub async fn alert_if_bgt_threshold_exceeded<P: Provider + Clone>(
-    provider:      &P,
-    bgt_token:     Address,
-    wallet:        Address,
-    threshold_wei: U256,
-) -> Result<()> {
-    let state    = BgtAlertState::new();
-    let high     = threshold_wei * U256::from(5u64);
-    check_bgt_thresholds(provider, bgt_token, wallet, threshold_wei, high, &state).await
 }
 
 /// Send to PAGERDUTY_WEBHOOK or SECONDARY_ALERT_URL if configured.

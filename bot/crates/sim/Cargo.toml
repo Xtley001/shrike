@@ -5,7 +5,6 @@ edition = "2021"
 
 [dependencies]
 alloy      = { workspace = true }
-revm       = { workspace = true }
 core-types = { path = "../core" }
 eyre       = { workspace = true }
 tokio      = { workspace = true }

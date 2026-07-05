@@ -4,7 +4,7 @@
 
 use alloy::{
     primitives::{Address, Bytes, U256},
-    providers::{Provider, ProviderBuilder, WsConnect},
+    providers::Provider,
     rpc::types::BlockNumberOrTag,
     signers::local::PrivateKeySigner,
     sol,
@@ -48,8 +48,7 @@ use sim::{
 };
 use sizing::optimizer::Optimizer;
 use api::routes::{ApiState, build_router};
-use shrike_depth::flash_source_depth;
-use shrike_node as node;
+use depth::flash_source_depth;
 
 // ── Gas limit constants ───────────────────────────────────────────────────────
 const ARB_GAS_LIMIT_2HOP: u64 = 500_000;
@@ -167,16 +166,10 @@ async fn main() -> Result<()> {
     let addrs  = Addresses::from_env()?;
     let params = Arc::new(RwLock::new(BotParams::from_env()?));
 
-    let ws_url = std::env::var("BERA_WS_URL")
-        .or_else(|_| std::env::var("BERACHAIN_WS_URL"))
-        .unwrap_or_else(|_| "ws://127.0.0.1:8546".into());
-
-    let provider = Arc::new(
-        ProviderBuilder::new()
-            .on_ws(WsConnect::new(&ws_url))
-            .await?,
-    );
-    info!(url = %ws_url, "Connected to node");
+    // H7: connect IPC-first (BERA_IPC_PATH), falling back to BERA_WS_URL — the
+    // co-located IPC socket is ~0.1 ms vs ~1–5 ms for WS and wins inclusion races.
+    let provider = Arc::new(node::connection::connect().await?);
+    info!("Provider connected (IPC-first, WS fallback)");
 
     let chain_id: u64 = std::env::var("CHAIN_ID")
         .map_err(|_| eyre::eyre!("CHAIN_ID not set"))?
@@ -221,9 +214,20 @@ async fn main() -> Result<()> {
     let bgt_state        = Arc::new(BgtAlertState::new());
     let daily_loss_wei: Arc<std::sync::Mutex<U256>> = Arc::new(std::sync::Mutex::new(U256::ZERO));
 
+    // Telegram creds — validated once at startup, then passed explicitly to
+    // every alert producer (C6). Never re-read from env in library code.
+    let tg_token   = std::env::var("TELEGRAM_BOT_TOKEN")
+        .map_err(|_| eyre::eyre!("TELEGRAM_BOT_TOKEN not set"))?;
+    let tg_chat_id = std::env::var("TELEGRAM_CHAT_ID")
+        .map_err(|_| eyre::eyre!("TELEGRAM_CHAT_ID not set"))?;
+
     let db_path        = std::env::var("STATE_DB_PATH").unwrap_or_else(|_| "shrike_state.db".into());
     let revert_tracker = Arc::new(RevertTracker::new(Some(&db_path)));
-    let gas_budget     = Arc::new(GasBudget::new(params.read().daily_gas_budget_gwei));
+    let gas_budget     = Arc::new(GasBudget::new(
+        params.read().daily_gas_budget_gwei,
+        tg_token.clone(),
+        tg_chat_id.clone(),
+    ));
     let trade_semaphore = Arc::new(Semaphore::new(params.read().max_concurrent_trades));
 
     // GAS_COST_HONEY_WEI default: 0.0005 HONEY (was 0.5 HONEY — 1000× too high)
@@ -241,16 +245,11 @@ async fn main() -> Result<()> {
     let routes: Arc<Vec<ThreeHopRoute>> = Arc::new(build_three_hop_routes(&addrs));
     info!(pairs = pairs.len(), routes = routes.len(), "Pair matrix loaded");
 
-    let tg_token   = std::env::var("TELEGRAM_BOT_TOKEN")
-        .map_err(|_| eyre::eyre!("TELEGRAM_BOT_TOKEN not set"))?;
-    let tg_chat_id = std::env::var("TELEGRAM_CHAT_ID")
-        .map_err(|_| eyre::eyre!("TELEGRAM_CHAT_ID not set"))?;
-
     let watchdog = Arc::new(ChainWatchdog::new(
         Arc::clone(&bot_paused),
         Arc::clone(&revert_tracker),
-        tg_token,
-        tg_chat_id,
+        tg_token.clone(),
+        tg_chat_id.clone(),
     ));
     { let w = Arc::clone(&watchdog); tokio::spawn(async move { w.run().await }); }
 
@@ -347,16 +346,18 @@ async fn main() -> Result<()> {
         }
 
         if block_number % 30 == 0 {
-            let (prov, wallet, bgt, std_t, hi_t, state) = (
+            let (prov, wallet, bgt, std_t, hi_t, state, tgt, tgc) = (
                 Arc::clone(&provider),
                 addrs.profit_wallet,
                 addrs.ibgt_token,
                 params.read().bgt_alert_threshold_wei,
                 params.read().bgt_high_threshold_wei,
                 Arc::clone(&bgt_state),
+                tg_token.clone(),
+                tg_chat_id.clone(),
             );
             tokio::spawn(async move {
-                if let Err(e) = check_bgt_thresholds(&*prov, bgt, wallet, std_t, hi_t, &state).await {
+                if let Err(e) = check_bgt_thresholds(&*prov, bgt, wallet, std_t, hi_t, &state, &tgt, &tgc).await {
                     warn!("BGT check: {e}");
                 }
             });
@@ -489,7 +490,7 @@ async fn main() -> Result<()> {
     // Primary stream ended — attempt seamless failover to RPC_FALLBACK_URL
     // before giving up (Grey Paper §10.2 / Finding #14).
     error!("Primary block stream ended — attempting fallback reconnect");
-    match shrike_node::connection::connect_fallback().await {
+    match node::connection::connect_fallback().await {
         Ok(_) => {
             // Fallback connected; systemd will restart us cleanly. Log and exit
             // so the process re-enters main() with the fallback provider.
@@ -614,8 +615,19 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
 
     let pf_gwei = params.read().max_priority_fee_gwei;
     let use_al  = params.read().use_access_lists;
-    let raw_tx = if let Some(pre) = presigner.get_presigned(&pair.name, nonce_counter.load(Ordering::SeqCst)) {
-        info!(pair=%pair.name, "Using pre-signed tx");
+    // H6: a presigned tx embeds a fixed nonce. Only use it if we can atomically
+    // claim that exact nonce from the shared counter — this stops a concurrent
+    // live `sign_tx` (which `fetch_add`s) from minting a second tx with the same
+    // nonce. If the claim fails (counter already advanced), fall through to live
+    // signing, which claims its own nonce.
+    let cur_nonce = nonce_counter.load(Ordering::SeqCst);
+    let presigned = presigner.get_presigned(&pair.name, cur_nonce).filter(|_| {
+        nonce_counter
+            .compare_exchange(cur_nonce, cur_nonce + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    });
+    let raw_tx = if let Some(pre) = presigned {
+        info!(pair=%pair.name, nonce=cur_nonce, "Using pre-signed tx (nonce claimed)");
         pre.signed_bytes
     } else {
         let al     = if use_al { al_cache.get(&pair.name) } else { None };
@@ -641,7 +653,7 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
     info!(pair=%pair.name, ?tx_hash, "Tx broadcast");
 
     match wait_for_receipt(provider, tx_hash, addrs.arb_contract).await {
-        Ok((success, gas_used, profit)) => {
+        Ok((success, gas_used, profit, gas_cost_wei)) => {
             let latency = now_ms() - t0;
             // Resync nonce from chain after tx is mined (success or revert)
             if let Ok(on_chain) = provider.get_transaction_count(caller).await {
@@ -653,7 +665,15 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
                 tracker.record_success("local_node");
             } else {
                 rt.record_revert(&pair.name);
-                warn!(pair=%pair.name, gas_used, revert_rate=%rt.revert_rate(&pair.name), "❌ TX REVERTED");
+                // H1: a reverted arb still burns gas — record it as realized loss
+                // so the daily-loss circuit breaker in the block loop can fire.
+                {
+                    let mut dl = daily_loss.lock().unwrap();
+                    *dl += gas_cost_wei;
+                }
+                warn!(pair=%pair.name, gas_used,
+                      loss=%format_honey(gas_cost_wei),
+                      revert_rate=%rt.revert_rate(&pair.name), "❌ TX REVERTED");
                 tracker.record_failure("local_node");
             }
             gas_budget.record_spend(gas_used * pf_gwei).await;
@@ -661,7 +681,7 @@ async fn execute_two_pool_arb<P: Provider + Clone>(
         Err(e) => warn!(pair=%pair.name, "Receipt: {e}"),
     }
 
-    let _ = (bot_paused, daily_loss);
+    let _ = bot_paused;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -678,7 +698,7 @@ async fn execute_three_hop_arb<P: Provider + Clone>(
     rt:           &RevertTracker,
     gas_budget:   &GasBudget,
     bot_paused:   &AtomicBool,
-    _daily_loss:  Arc<std::sync::Mutex<U256>>,
+    daily_loss:   Arc<std::sync::Mutex<U256>>,
     sa: PoolState, sb: PoolState, sc: PoolState,
     block_ts:     u64,
     quoter_addr:  Address,
@@ -779,7 +799,7 @@ async fn execute_three_hop_arb<P: Provider + Clone>(
     info!(route=%route.name, ?tx_hash, "3-hop tx broadcast");
 
     match wait_for_receipt(provider, tx_hash, addrs.arb_contract).await {
-        Ok((success, gas_used, profit)) => {
+        Ok((success, gas_used, profit, gas_cost_wei)) => {
             if let Ok(on_chain) = provider.get_transaction_count(caller).await {
                 nonce_counter.store(on_chain, Ordering::SeqCst);
             }
@@ -789,7 +809,12 @@ async fn execute_three_hop_arb<P: Provider + Clone>(
                 tracker.record_success("local_node");
             } else {
                 rt.record_revert(&route.name);
-                warn!(route=%route.name, gas_used, "❌ 3-HOP REVERTED");
+                // H1: record reverted-tx gas as realized loss for the breaker.
+                {
+                    let mut dl = daily_loss.lock().unwrap();
+                    *dl += gas_cost_wei;
+                }
+                warn!(route=%route.name, gas_used, loss=%format_honey(gas_cost_wei), "❌ 3-HOP REVERTED");
                 tracker.record_failure("local_node");
             }
             gas_budget.record_spend(gas_used * pf_gwei).await;
@@ -830,64 +855,66 @@ async fn refresh_pool_states<P: Provider + Clone>(
     pools.sort_by_key(|(a, _, _, t0, t1)| (*a, *t0, *t1));
     pools.dedup_by_key(|(a, _, _, t0, t1)| (*a, *t0, *t1));
 
-    for (pool_addr, dex, fee_bps, token0, token1) in pools {
+    // M1: overlap every per-pool read concurrently instead of awaiting them in
+    // sequence. `join_all` drives all the futures on this task at once, turning
+    // ~2N sequential RPC round-trips (50–150 ms/block) into one concurrent burst
+    // bounded by the slowest single call. Inserts land in the concurrent DashMap.
+    let bex_vault = std::env::var("BEX_VAULT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(feeds::bex::BEX_VAULT_SENTINEL);
+
+    let tasks = pools.into_iter().map(|(pool_addr, dex, fee_bps, token0, token1)| {
         let key: PoolKey = (pool_addr, token0, token1);
-        match dex {
-            Dex::KodiakV3 => {
-                if let Ok((sqrt_price, tick, liquidity)) = fetch_v3_slot0(provider, pool_addr).await {
-                    states.insert(key, PoolState {
-                        sqrt_price_x96:   sqrt_price,
-                        tick,
-                        liquidity,
-                        fee:              fee_bps as u32 * 100,
-                        updated_at_block: block_number,
-                    });
+        async move {
+            match dex {
+                Dex::KodiakV3 => {
+                    if let Ok((sqrt_price, tick, liquidity)) = fetch_v3_slot0(provider, pool_addr).await {
+                        states.insert(key, PoolState {
+                            sqrt_price_x96:   sqrt_price,
+                            tick,
+                            liquidity,
+                            fee:              fee_bps as u32 * 100,
+                            updated_at_block: block_number,
+                        });
+                    }
                 }
-            }
-            Dex::KodiakV2 => {
-                if let Ok(state) = feeds::kodiak_v2::update_v2_pool_state(provider, pool_addr, block_number).await {
-                    states.insert(key, state);
+                Dex::KodiakV2 => {
+                    if let Ok(state) = feeds::kodiak_v2::update_v2_pool_state(provider, pool_addr, block_number).await {
+                        states.insert(key, state);
+                    }
                 }
-            }
-            Dex::Bex => {
-                // Finding #4: BEX is Balancer V2 — query via Vault.getPoolTokens(), not getReserves()
-                let vault_addr = std::env::var("BEX_VAULT")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(feeds::bex::BEX_VAULT_SENTINEL);
-                // pool_addr encodes the Balancer poolId as bytes32 packed into an address
-                let pool_id_bytes: [u8; 32] = {
-                    let mut b = [0u8; 32];
-                    b[..20].copy_from_slice(pool_addr.as_ref());
-                    b
-                };
-                let pool_id = alloy::primitives::FixedBytes::<32>::from(pool_id_bytes);
-                if let Ok(state) = feeds::bex::update_bex_pool_state(
-                    provider, pool_id, token0, token1, vault_addr, block_number,
-                ).await {
-                    states.insert(key, state);
+                Dex::Bex => {
+                    // pool_addr encodes the Balancer poolId as bytes32 (H5 plumbing)
+                    let pool_id_bytes: [u8; 32] = {
+                        let mut b = [0u8; 32];
+                        b[..20].copy_from_slice(pool_addr.as_ref());
+                        b
+                    };
+                    let pool_id = alloy::primitives::FixedBytes::<32>::from(pool_id_bytes);
+                    if let Ok(state) = feeds::bex::update_bex_pool_state(
+                        provider, pool_id, token0, token1, bex_vault, block_number,
+                    ).await {
+                        states.insert(key, state);
+                    }
                 }
-            }
-            Dex::WooFi => {
-                // Use the pool's own token0/token1 for each WooFi entry —
-                // this is what fixes the key collision. Previously all three
-                // WooFi pairs fetched HONEY/USDC price and stored it under
-                // the same woofi_woo_pp address key.
-                if let Ok(state) = feeds::woofi::update_woofi_pool_state(
-                    provider, pool_addr,
-                    token0, token1,
-                    block_number,
-                ).await {
-                    states.insert(key, state);
+                Dex::WooFi => {
+                    if let Ok(state) = feeds::woofi::update_woofi_pool_state(
+                        provider, pool_addr, token0, token1, block_number,
+                    ).await {
+                        states.insert(key, state);
+                    }
                 }
-            }
-            Dex::BrownFi => {
-                if let Ok(state) = feeds::brownfi::update_brownfi_pool_state(provider, pool_addr, block_number).await {
-                    states.insert(key, state);
+                Dex::BrownFi => {
+                    if let Ok(state) = feeds::brownfi::update_brownfi_pool_state(provider, pool_addr, block_number).await {
+                        states.insert(key, state);
+                    }
                 }
             }
         }
-    }
+    });
+
+    futures_util::future::join_all(tasks).await;
     Ok(())
 }
 
@@ -1020,7 +1047,7 @@ async fn wait_for_receipt<P: Provider + Clone>(
     provider:     &P,
     hash:         alloy::primitives::TxHash,
     arb_contract: Address,
-) -> Result<(bool, u64, Option<U256>)> {
+) -> Result<(bool, u64, Option<U256>, U256)> {
     use alloy::providers::PendingTransactionConfig;
     let receipt = tokio::time::timeout(
         tokio::time::Duration::from_secs(60),
@@ -1034,6 +1061,9 @@ async fn wait_for_receipt<P: Provider + Clone>(
     let success  = receipt.status();
     let gas_used = receipt.gas_used;
 
+    // Realized gas cost in wei — used to feed the daily-loss breaker (H1).
+    let gas_cost_wei = U256::from(gas_used) * U256::from(receipt.effective_gas_price);
+
     let net_profit = if success {
         receipt.logs().iter()
             .filter(|l| l.address() == arb_contract)
@@ -1043,7 +1073,7 @@ async fn wait_for_receipt<P: Provider + Clone>(
             })
     } else { None };
 
-    Ok((success, gas_used, net_profit))
+    Ok((success, gas_used, net_profit, gas_cost_wei))
 }
 
 fn flash_pool_addr(source: &FlashSource, addrs: &Addresses) -> Address {

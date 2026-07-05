@@ -1,22 +1,22 @@
-use alloy::providers::{Provider, ProviderBuilder, WsConnect};
+use alloy::providers::{IpcConnect, Provider, ProviderBuilder, WsConnect};
 use eyre::Result;
 use std::env;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
 /// Returns an alloy provider connected via IPC (preferred) or WebSocket (fallback).
 /// IPC latency ~0.1ms; WS ~1-5ms. Never use HTTP for block subscriptions.
 /// See Grey Paper §10.2.
 ///
-/// Finding #14: BERA_WS_URL and RPC_FALLBACK_URL are required env vars — no
-/// hardcoded localhost defaults. On stream termination, callers should call
-/// `connect_with_fallback()` to reconnect to the backup provider seamlessly.
-pub async fn connect() -> Result<impl Provider + Clone> {
+/// H7 / Finding #14: `BERA_IPC_PATH` is tried first (co-located node), then
+/// `BERA_WS_URL`. The return type is `Send + Sync + 'static` so `main` can hold
+/// it behind `Arc<dyn Provider + Send + Sync>` for the simulator.
+pub async fn connect() -> Result<impl Provider + Clone + Send + Sync + 'static> {
     // Try IPC first — optional, no hard require (socket may not exist on all setups)
     if let Ok(ipc_path) = env::var("BERA_IPC_PATH") {
         if std::path::Path::new(&ipc_path).exists() {
             info!(path = %ipc_path, "Connecting via IPC socket");
             let provider = ProviderBuilder::new()
-                .on_ipc(&ipc_path)
+                .connect_ipc(IpcConnect::new(ipc_path))
                 .await
                 .map_err(|e| eyre::eyre!("IPC connection failed: {e}"))?;
             info!("IPC connection established");
@@ -31,7 +31,7 @@ pub async fn connect() -> Result<impl Provider + Clone> {
 
     info!(url = %ws_url, "Connecting via WebSocket");
     let provider = ProviderBuilder::new()
-        .on_ws(WsConnect::new(&ws_url))
+        .connect_ws(WsConnect::new(&ws_url))
         .await
         .map_err(|e| eyre::eyre!("WebSocket connection failed: {e}"))?;
 
@@ -41,14 +41,14 @@ pub async fn connect() -> Result<impl Provider + Clone> {
 
 /// Reconnect using RPC_FALLBACK_URL (required, Grey Paper §10.2).
 /// Call this when the primary block stream ends (stream returns None) so the
-/// bot seamlessly switches to the backup provider instead of exiting.
-pub async fn connect_fallback() -> Result<impl Provider + Clone> {
+/// bot can switch to the backup provider instead of exiting.
+pub async fn connect_fallback() -> Result<impl Provider + Clone + Send + Sync + 'static> {
     let fallback_url = env::var("RPC_FALLBACK_URL")
         .map_err(|_| eyre::eyre!("RPC_FALLBACK_URL not set — required for failover (Grey Paper §10.2)"))?;
 
     error!(url = %fallback_url, "Primary stream ended — reconnecting via fallback provider");
     let provider = ProviderBuilder::new()
-        .on_ws(WsConnect::new(&fallback_url))
+        .connect_ws(WsConnect::new(&fallback_url))
         .await
         .map_err(|e| eyre::eyre!("Fallback WebSocket connection failed: {e}"))?;
 

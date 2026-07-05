@@ -1,5 +1,30 @@
 # SHRIKE Changelog
 
+## v2.4 — July 2026
+
+_Audit remediation pass. Remaining work is tracked in [`TODO.md`](./TODO.md)._
+
+### Fixed
+- **Build: all compile blockers (C1–C8) resolved** — stray brace in `ShrikeArb.sol`, undefined `buy_sqrt_price_x96`, non-compiling revm simulator, sim call sites, access-list builder call, `send_alert` arity, unimported `error!`, and the deploy-script `bexVault` argument.
+- **Build: four additional blockers** — invalid alloy feature names (`transports-*` → `transport-*`), stale `ProviderBuilder::on_ws` (→ `connect_ws`/`connect_ipc` for alloy 2.1), `shrike_depth`/`shrike_node` extern-name mismatches, and a dangling `revm` manifest reference.
+- **Sim: revm dependency dropped** — replaced with a correct `eth_call`/`eth_estimateGas` simulator over alloy; removes the false "no network round-trip" claim.
+- **Risk: daily-loss circuit breaker now fires (H1)** — reverted-tx gas cost is recorded to `daily_loss_wei`.
+- **Sizing: WooFi sells now binary-searched (H4)** — no longer sized at `max_input`; the true interior optimum is found.
+- **Executor: presigned-tx nonce race closed (H6)** — the embedded nonce is claimed atomically via `compare_exchange`.
+- **Node: IPC-first hot path wired (H7)** — provider routed through `connect()` (`BERA_IPC_PATH`, WS fallback).
+- **Latency: `refresh_pool_states` parallelized (M1)** — per-pool reads overlap via `join_all`.
+
+### Removed
+- **Executor: dead `submit_to_eth_builders`** (Berachain has no bundle relay) and the unused `alert_if_bgt_threshold_exceeded` helper (M2).
+
+### Changed
+- **Config: `max_concurrent_trades` default 2 → 1** — matches the README and H6 guidance.
+
+### Deferred (tracked in `TODO.md`)
+- H2 (decimal numéraire), H3 (oracle front-run pipeline), H5 (BEX `bytes32` poolId), M3–M6.
+
+---
+
 ## v2.3 — May 2026
 
 ### Critical fixes

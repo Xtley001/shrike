@@ -109,30 +109,14 @@ impl Optimizer {
         let buy_fee_bps   = pair.buy_pool.fee_bps;
         let sell_fee_bps  = pair.sell_pool.fee_bps;
 
-        // WooFi: PMM is linear — optimal is max_input (profit grows linearly until gas dominates)
-        if sell_dex == Dex::WooFi {
-            let profit = two_pool_profit(
-                max_input,
-                buy_res_in, buy_res_out, buy_fee_bps,
-                sell_res_in, sell_res_out, sell_fee_bps,
-                Dex::WooFi, sell_sqrt_price_x96,
-                flash_fee_bps, self.gas_cost_wei,
-            );
-            if profit <= 0 { return None; }
-            let ep = U256::from(profit as u128);
-            if ep < self.min_profit_wei { return None; }
-            let expected_buy_out  = woofi_linear_output(max_input, buy_sqrt_price_x96.unwrap_or(U256::ZERO));
-            let expected_sell_out = expected_buy_out + ep;
-            return Some(SizeResult {
-                optimal_input: max_input,
-                estimated_profit: ep,
-                flash_source: pair.flash_source,
-                expected_buy_out,
-                expected_sell_out,
-            });
-        }
-
-        // AMM pools: binary search — 24 iterations gives ~1 ppm precision
+        // H4 fix: WooFi sells are NOT sized at max_input. The sell leg is
+        // ~linear (WooFi PMM) but the buy leg is a convex AMM (KodiakV3), so
+        // net profit is concave with an interior maximum. Returning max_input
+        // systematically oversizes into price impact and reverts. Run the same
+        // binary search for every sell dex — `two_pool_profit` already applies
+        // `woofi_linear_output` for the WooFi sell leg internally.
+        //
+        // Binary search — 24 iterations gives ~1 ppm precision.
         let probe = max_input / U256::from(100u64);
         if two_pool_profit(
             probe,

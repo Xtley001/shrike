@@ -554,7 +554,6 @@ contract ShrikeArb {
             address(this)
         );
     }
-    }
 
     /// BEX — Balancer V2 weighted pool AMM.
     /// `pool` is the poolId (bytes32 packed into address — caller must cast).

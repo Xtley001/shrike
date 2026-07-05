@@ -28,6 +28,7 @@ contract Deploy is Script {
         address profitWallet = vm.envAddress("PROFIT_WALLET_ADDRESS");
         address honeyToken   = vm.envAddress("HONEY_TOKEN");
         address v3Router     = vm.envAddress("KODIAK_V3_ROUTER");
+        address bexVault     = vm.envAddress("BEX_VAULT");
         uint256 minProfit    = vm.envUint("MIN_PROFIT_HONEY_WEI");
 
         // Flash pool whitelist — only these Kodiak V3 pools may call the flash callback
@@ -42,6 +43,7 @@ contract Deploy is Script {
             profitWallet,
             honeyToken,
             v3Router,
+            bexVault,
             flashPools,
             minProfit
         );

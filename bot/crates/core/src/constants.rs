@@ -161,8 +161,10 @@ impl BotParams {
                     .parse::<u128>()?
             ),
             // Operational params — safe documented defaults; optionally override in .env
+            // Default 1 (was 2): >1 in-flight arb shares one hot nonce path.
+            // Keep at 1 until nonce discipline is proven under load (README, H6).
             max_concurrent_trades: env::var("MAX_CONCURRENT_TRADES")
-                .ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             // §4.1 — default 3 blocks: N+1, N+2, N+3
             bundle_block_lookahead: env::var("BUNDLE_BLOCK_LOOKAHEAD")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(3),

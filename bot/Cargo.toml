@@ -26,10 +26,11 @@ alloy = { version = "2.0", features = [
     "sol-types",
     "contract",
     "rpc-types",
-    "transports-ws",
-    "transports-http",
+    "provider-ipc",
+    "transport-ws",
+    "transport-http",
+    "transport-ipc",
 ] }
-revm         = { version = "14", features = ["ethersdb"] }
 axum         = { version = "0.7", features = ["json"] }
 dashmap      = "6"
 dotenvy      = "0.15"

@@ -10,7 +10,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 use alloy::{
-    primitives::Address,
+    primitives::{Address, U256},
     providers::Provider,
     rpc::types::AccessList,
 };
@@ -64,15 +64,24 @@ pub async fn build_access_lists<P: Provider + Clone>(
     for pair in pairs {
         // Build representative calldata with zero flash amount — enough to
         // touch the correct storage slots without actually executing.
+        // Representative calldata matching the current 14-arg builder signature.
+        // Amounts/min-profit are zero — enough to touch the correct storage slots
+        // without executing. Token placeholders come from the buy pool.
         let dummy_calldata = builder::build_two_pool_calldata(
-            addrs.honey_usdc_pool,   // flash pool placeholder
+            addrs.honey_usdc_pool,      // flash_pool placeholder
+            U256::ZERO,                 // flash_amount
             pair.buy_pool.address,
             pair.sell_pool.address,
-            alloy::primitives::U256::ZERO,
-            alloy::primitives::U256::ZERO,
+            &pair.buy_pool.dex,
+            &pair.sell_pool.dex,
+            pair.buy_pool.fee_bps,
+            pair.sell_pool.fee_bps,
+            pair.buy_pool.token0,       // flash_token placeholder
+            pair.buy_pool.token1,       // mid_token placeholder
+            U256::ZERO,                 // min_profit
             block_ts,
-            pair.buy_pool.dex == core_types::types::Dex::KodiakV3,
-            pair.sell_pool.dex == core_types::types::Dex::KodiakV3,
+            U256::ZERO,                 // expected_buy_out
+            U256::ZERO,                 // expected_sell_out
         );
 
         let tx = alloy::rpc::types::TransactionRequest::default()
